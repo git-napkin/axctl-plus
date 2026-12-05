@@ -1,5 +1,7 @@
 package ipc
 
+import "math"
+
 type Window struct {
 	ID           string                 `json:"id"`
 	Title        string                 `json:"title"`
@@ -23,15 +25,27 @@ type Workspace struct {
 }
 
 type Monitor struct {
-	ID          string                 `json:"id"`
-	Name        string                 `json:"name"`
-	Description string                 `json:"description,omitempty"`
-	Width       int                    `json:"width"`
-	Height      int                    `json:"height"`
-	RefreshRate float64                `json:"refresh_rate,omitempty"`
-	Scale       float64                `json:"scale,omitempty"`
-	IsFocused   bool                   `json:"is_focused"`
-	Metadata    map[string]interface{} `json:"metadata,omitempty"`
+	ID            string                 `json:"id"`
+	Name          string                 `json:"name"`
+	Description   string                 `json:"description,omitempty"`
+	Width         int                    `json:"width"`
+	Height        int                    `json:"height"`
+	// Logical dimensions are additive and omitted when an adapter cannot supply them.
+	LogicalWidth  int                    `json:"logical_width,omitempty"`
+	LogicalHeight int                    `json:"logical_height,omitempty"`
+	RefreshRate   float64                `json:"refresh_rate,omitempty"`
+	Scale         float64                `json:"scale,omitempty"`
+	IsFocused     bool                   `json:"is_focused"`
+	Metadata      map[string]interface{} `json:"metadata,omitempty"`
+}
+
+// LogicalSizeFromPhysical derives logical dimensions from physical mode size
+// and output scale. A missing or invalid scale keeps the dimensions unchanged.
+func LogicalSizeFromPhysical(width, height int, scale float64) (int, int) {
+	if scale <= 0 {
+		return width, height
+	}
+	return int(math.Round(float64(width) / scale)), int(math.Round(float64(height) / scale))
 }
 
 type Capabilities struct {

@@ -227,6 +227,43 @@ func TestListMonitorsPreservesLegacySpecialWorkspaceID(t *testing.T) {
 	}
 }
 
+func TestListMonitorsAddsLogicalSizeWithoutChangingPhysicalSize(t *testing.T) {
+	responses := map[string]string{
+		"j/monitors": `[
+      {"id":0,"name":"eDP-1","width":2880,"height":1800,"refreshRate":60.0,"focused":true,"scale":2.0,"x":0,"y":0,"transform":0,"activeWorkspace":{"id":1,"name":"1"},"specialWorkspace":{"id":0,"name":""}},
+      {"id":1,"name":"DP-1","width":1920,"height":1080,"refreshRate":60.0,"focused":false,"scale":1.0,"x":1440,"y":0,"transform":0,"activeWorkspace":{"id":2,"name":"2"},"specialWorkspace":{"id":0,"name":""}},
+      {"id":2,"name":"DP-2","width":1600,"height":900,"refreshRate":60.0,"focused":false,"scale":0.0,"x":3360,"y":0,"transform":0,"activeWorkspace":{"id":3,"name":"3"},"specialWorkspace":{"id":0,"name":""}}
+    ]`,
+	}
+	runFakeHyprlandSocketWithResponses(t, []string{`{"version":"0.57.0"}`}, responses)
+	h := &Hyprland{signature: "test"}
+
+	monitors, err := h.ListMonitors()
+	if err != nil {
+		t.Fatalf("ListMonitors() error = %v", err)
+	}
+	if len(monitors) != 3 {
+		t.Fatalf("monitors = %d, want 3", len(monitors))
+	}
+	wants := []struct {
+		physicalWidth, physicalHeight int
+		logicalWidth, logicalHeight   int
+	}{
+		{physicalWidth: 2880, physicalHeight: 1800, logicalWidth: 1440, logicalHeight: 900},
+		{physicalWidth: 1920, physicalHeight: 1080, logicalWidth: 1920, logicalHeight: 1080},
+		{physicalWidth: 1600, physicalHeight: 900, logicalWidth: 1600, logicalHeight: 900},
+	}
+	for i, want := range wants {
+		got := monitors[i]
+		if got.Width != want.physicalWidth || got.Height != want.physicalHeight {
+			t.Errorf("monitor %d physical = %dx%d, want %dx%d", i, got.Width, got.Height, want.physicalWidth, want.physicalHeight)
+		}
+		if got.LogicalWidth != want.logicalWidth || got.LogicalHeight != want.logicalHeight {
+			t.Errorf("monitor %d logical = %dx%d, want %dx%d", i, got.LogicalWidth, got.LogicalHeight, want.logicalWidth, want.logicalHeight)
+		}
+	}
+}
+
 func TestParseUrgentPayload(t *testing.T) {
 	tests := []struct {
 		name    string

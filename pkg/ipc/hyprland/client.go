@@ -587,15 +587,18 @@ func (h *Hyprland) ListMonitors() ([]ipc.Monitor, error) {
 		if specialWorkspaceOpen(m.SpecialWorkspace) {
 			visibleID = workspaceIdentityForVersion(m.SpecialWorkspace, addressWorkspaces)
 		}
+		logicalWidth, logicalHeight := ipc.LogicalSizeFromPhysical(m.Width, m.Height, m.Scale)
 		res[i] = ipc.Monitor{
-			ID:          fmt.Sprintf("%d", m.ID),
-			Name:        m.Name,
-			Description: "",
-			Width:       m.Width,
-			Height:      m.Height,
-			RefreshRate: m.RefreshRate,
-			Scale:       m.Scale,
-			IsFocused:   m.Focused,
+			ID:            fmt.Sprintf("%d", m.ID),
+			Name:          m.Name,
+			Description:   "",
+			Width:         m.Width,
+			Height:        m.Height,
+			LogicalWidth:  logicalWidth,
+			LogicalHeight: logicalHeight,
+			RefreshRate:   m.RefreshRate,
+			Scale:         m.Scale,
+			IsFocused:     m.Focused,
 			Metadata: map[string]interface{}{
 				"active_workspace":  activeID,
 				"visible_workspace": visibleID,
