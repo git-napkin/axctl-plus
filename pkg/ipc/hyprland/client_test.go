@@ -1,6 +1,7 @@
 package hyprland
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -72,6 +73,194 @@ func TestIsHyprlandVersionAtLeast055(t *testing.T) {
 				t.Fatalf("isHyprlandVersionAtLeast(%q, 0, 55) = %v, want %v", tt.version, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestIsHyprlandVersionAtLeast057(t *testing.T) {
+	tests := []struct {
+		version string
+		want    bool
+	}{
+		{version: "0.56.2", want: false},
+		{version: "0.57.0", want: true},
+		{version: "v0.57.1", want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.version, func(t *testing.T) {
+			if got := isHyprlandVersionAtLeast(tt.version, 0, 57); got != tt.want {
+				t.Fatalf("isHyprlandVersionAtLeast(%q, 0, 57) = %v, want %v", tt.version, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestListWindowsWorkspaceIdentityByHyprlandVersion(t *testing.T) {
+	tests := []struct {
+		name           string
+		version        string
+		workspace      string
+		wantID         string
+		wantFull       bool
+		wantSecondFull bool
+	}{
+		{
+			name:      "0.56 keeps workspace name fallback",
+			version:   `{"version":"0.56.2"}`,
+			workspace: `{"address":"special:address","type":"special","name":"special:magic"}`,
+			wantID:    "special:magic",
+			wantFull:  true,
+		},
+		{
+			name:      "0.57 uses address and preserves fullscreen distinction",
+			version:   `{"version":"0.57.0"}`,
+			workspace: `{"address":"special:address","type":"special","name":"special:magic"}`,
+			wantID:    "special:address",
+			wantFull:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			responses := map[string]string{
+				"j/clients": fmt.Sprintf(`[
+          {"address":"0x1","title":"special","class":"term","fullscreen":2,"workspace":%s},
+          {"address":"0x2","title":"maximized","class":"editor","fullscreen":1,"workspace":{"address":"3","id":3,"type":"normal","name":"3"}}
+        ]`, tt.workspace),
+			}
+			runFakeHyprlandSocketWithResponses(t, []string{tt.version}, responses)
+			h := &Hyprland{signature: "test"}
+
+			windows, err := h.ListWindows()
+			if err != nil {
+				t.Fatalf("ListWindows() error = %v", err)
+			}
+			if len(windows) != 2 {
+				t.Fatalf("windows = %d, want 2", len(windows))
+			}
+			if windows[0].WorkspaceID != tt.wantID {
+				t.Fatalf("special workspace id = %q, want %q", windows[0].WorkspaceID, tt.wantID)
+			}
+			if windows[0].IsFullscreen != tt.wantFull {
+				t.Fatalf("fullscreen window IsFullscreen = %v, want %v", windows[0].IsFullscreen, tt.wantFull)
+			}
+			if windows[1].IsFullscreen != tt.wantSecondFull {
+				t.Fatalf("maximized window IsFullscreen = %v, want %v", windows[1].IsFullscreen, tt.wantSecondFull)
+			}
+		})
+	}
+}
+
+func TestListWorkspaces057UsesAddressForSpecialIdentity(t *testing.T) {
+	responses := map[string]string{
+		"j/workspaces": `[
+      {"address":"special:address","type":"special","name":"special:magic","monitor":"HDMI-A-1"},
+      {"address":"3","id":3,"type":"normal","name":"3","monitor":"HDMI-A-1"}
+    ]`,
+		"j/activeworkspace": `{"address":"special:address","type":"special","name":"special:magic","monitor":"HDMI-A-1"}`,
+	}
+	runFakeHyprlandSocketWithResponses(t, []string{`{"version":"0.57.0"}`}, responses)
+	h := &Hyprland{signature: "test"}
+
+	workspaces, err := h.ListWorkspaces()
+	if err != nil {
+		t.Fatalf("ListWorkspaces() error = %v", err)
+	}
+	if len(workspaces) != 2 {
+		t.Fatalf("workspaces = %d, want 2", len(workspaces))
+	}
+	if workspaces[0].ID != "special:address" || !workspaces[0].IsActive {
+		t.Fatalf("special workspace = (%q, active=%v), want (special:address, true)", workspaces[0].ID, workspaces[0].IsActive)
+	}
+	if workspaces[1].ID != "3" || workspaces[1].IsActive {
+		t.Fatalf("normal workspace = (%q, active=%v), want (3, false)", workspaces[1].ID, workspaces[1].IsActive)
+	}
+}
+
+func TestListMonitors057KeepsSpecialWorkspaceVisible(t *testing.T) {
+	responses := map[string]string{
+		"j/monitors": `[{"id":0,"name":"HDMI-A-1","width":1920,"height":1080,"refreshRate":60.0,"focused":true,"scale":1.0,"x":0,"y":0,"transform":0,"activeWorkspace":{"address":"3","id":3,"type":"normal","name":"3"},"specialWorkspace":{"address":"special:address","type":"special","name":"special:magic"}}]`,
+	}
+	runFakeHyprlandSocketWithResponses(t, []string{`{"version":"0.57.0"}`}, responses)
+	h := &Hyprland{signature: "test"}
+
+	monitors, err := h.ListMonitors()
+	if err != nil {
+		t.Fatalf("ListMonitors() error = %v", err)
+	}
+	if got := monitors[0].Metadata["active_workspace"]; got != "3" {
+		t.Fatalf("active_workspace = %v, want 3", got)
+	}
+	if got := monitors[0].Metadata["visible_workspace"]; got != "special:address" {
+		t.Fatalf("visible_workspace = %v, want special:address", got)
+	}
+}
+
+func TestListMonitorsFallsBackToActiveWorkspaceWhenSpecialIsClosed(t *testing.T) {
+	responses := map[string]string{
+		"j/monitors": `[{"id":0,"name":"HDMI-A-1","width":1920,"height":1080,"refreshRate":60.0,"focused":true,"scale":1.0,"x":0,"y":0,"transform":0,"activeWorkspace":{"address":"3","id":3,"type":"normal","name":"3"},"specialWorkspace":{"address":"","type":"","name":""}}]`,
+	}
+	runFakeHyprlandSocketWithResponses(t, []string{`{"version":"0.57.0"}`}, responses)
+	h := &Hyprland{signature: "test"}
+
+	monitors, err := h.ListMonitors()
+	if err != nil {
+		t.Fatalf("ListMonitors() error = %v", err)
+	}
+	if got := monitors[0].Metadata["visible_workspace"]; got != "3" {
+		t.Fatalf("visible_workspace = %v, want 3", got)
+	}
+}
+
+func TestListMonitorsPreservesLegacySpecialWorkspaceID(t *testing.T) {
+	responses := map[string]string{
+		"j/monitors": `[{"id":0,"name":"HDMI-A-1","width":1920,"height":1080,"refreshRate":60.0,"focused":true,"scale":1.0,"x":0,"y":0,"transform":0,"activeWorkspace":{"id":3,"name":"3"},"specialWorkspace":{"id":-99,"name":"special"}}]`,
+	}
+	runFakeHyprlandSocketWithResponses(t, []string{`{"version":"0.56.2"}`}, responses)
+	h := &Hyprland{signature: "test"}
+
+	monitors, err := h.ListMonitors()
+	if err != nil {
+		t.Fatalf("ListMonitors() error = %v", err)
+	}
+	if got := monitors[0].Metadata["visible_workspace"]; got != "-99" {
+		t.Fatalf("visible_workspace = %v, want -99", got)
+	}
+}
+
+func TestListMonitorsAddsLogicalSizeWithoutChangingPhysicalSize(t *testing.T) {
+	responses := map[string]string{
+		"j/monitors": `[
+      {"id":0,"name":"eDP-1","width":2880,"height":1800,"refreshRate":60.0,"focused":true,"scale":2.0,"x":0,"y":0,"transform":0,"activeWorkspace":{"id":1,"name":"1"},"specialWorkspace":{"id":0,"name":""}},
+      {"id":1,"name":"DP-1","width":1920,"height":1080,"refreshRate":60.0,"focused":false,"scale":1.0,"x":1440,"y":0,"transform":0,"activeWorkspace":{"id":2,"name":"2"},"specialWorkspace":{"id":0,"name":""}},
+      {"id":2,"name":"DP-2","width":1600,"height":900,"refreshRate":60.0,"focused":false,"scale":0.0,"x":3360,"y":0,"transform":0,"activeWorkspace":{"id":3,"name":"3"},"specialWorkspace":{"id":0,"name":""}}
+    ]`,
+	}
+	runFakeHyprlandSocketWithResponses(t, []string{`{"version":"0.57.0"}`}, responses)
+	h := &Hyprland{signature: "test"}
+
+	monitors, err := h.ListMonitors()
+	if err != nil {
+		t.Fatalf("ListMonitors() error = %v", err)
+	}
+	if len(monitors) != 3 {
+		t.Fatalf("monitors = %d, want 3", len(monitors))
+	}
+	wants := []struct {
+		physicalWidth, physicalHeight int
+		logicalWidth, logicalHeight   int
+	}{
+		{physicalWidth: 2880, physicalHeight: 1800, logicalWidth: 1440, logicalHeight: 900},
+		{physicalWidth: 1920, physicalHeight: 1080, logicalWidth: 1920, logicalHeight: 1080},
+		{physicalWidth: 1600, physicalHeight: 900, logicalWidth: 1600, logicalHeight: 900},
+	}
+	for i, want := range wants {
+		got := monitors[i]
+		if got.Width != want.physicalWidth || got.Height != want.physicalHeight {
+			t.Errorf("monitor %d physical = %dx%d, want %dx%d", i, got.Width, got.Height, want.physicalWidth, want.physicalHeight)
+		}
+		if got.LogicalWidth != want.logicalWidth || got.LogicalHeight != want.logicalHeight {
+			t.Errorf("monitor %d logical = %dx%d, want %dx%d", i, got.LogicalWidth, got.LogicalHeight, want.logicalWidth, want.logicalHeight)
+		}
 	}
 }
 
@@ -195,6 +384,10 @@ func TestHyprlandLuaDispatcherCommands(t *testing.T) {
 }
 
 func runFakeHyprlandSocket(t *testing.T, versions []string) func() []string {
+	return runFakeHyprlandSocketWithResponses(t, versions, nil)
+}
+
+func runFakeHyprlandSocketWithResponses(t *testing.T, versions []string, responses map[string]string) func() []string {
 	t.Helper()
 
 	runtimeDir := t.TempDir()
@@ -234,12 +427,19 @@ func runFakeHyprlandSocket(t *testing.T, versions []string) func() []string {
 				commands = append(commands, cmd)
 				mu.Unlock()
 				if cmd == "j/version" {
-					version := versions[len(versions)-1]
+					version := `{}`
+					if len(versions) > 0 {
+						version = versions[len(versions)-1]
+					}
 					if versionIndex < len(versions) {
 						version = versions[versionIndex]
 					}
 					versionIndex++
 					_, _ = conn.Write([]byte(version))
+					return
+				}
+				if response, ok := responses[cmd]; ok {
+					_, _ = conn.Write([]byte(response))
 					return
 				}
 				_, _ = conn.Write([]byte("ok"))

@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"sync"
@@ -14,13 +15,90 @@ type Server struct {
 	compositor ipc.Compositor
 	socketPath string
 	cache      *ipc.StateCache
-	clients    map[net.Conn]struct{}
+	clients    map[net.Conn]*eventClient
 	clientsMu  sync.RWMutex
 	idleMgr    *IdleManager
 
 	// ConfigReloader re-applies the TOML file after Config.Set.
 	// Set by main.go to avoid a server → config → server import cycle.
 	ConfigReloader func()
+}
+
+// eventClient serializes every server-to-client message after subscription.
+// If its bounded queue fills, the connection is closed so the client cannot
+// keep consuming an incomplete event stream. Reconnecting and calling
+// System.Subscribe always starts with a fresh State.Dump.
+type eventClient struct {
+	conn      net.Conn
+	out       chan []byte
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+const eventClientQueueSize = 256
+
+func newEventClient(conn net.Conn) *eventClient {
+	return &eventClient{
+		conn: conn,
+		out:  make(chan []byte, eventClientQueueSize),
+		done: make(chan struct{}),
+	}
+}
+
+// enqueue is non-blocking. On overflow, closing the socket is an explicit
+// resync signal: the client must reconnect and subscribe to receive a full
+// snapshot rather than silently missing state changes.
+func (ec *eventClient) enqueue(data []byte) bool {
+	select {
+	case <-ec.done:
+		return false
+	default:
+	}
+
+	select {
+	case ec.out <- data:
+		return true
+	case <-ec.done:
+		return false
+	default:
+		ec.close()
+		return false
+	}
+}
+
+func (ec *eventClient) close() {
+	ec.closeOnce.Do(func() {
+		close(ec.done)
+		_ = ec.conn.Close()
+	})
+}
+
+func (ec *eventClient) writeLoop() {
+	for {
+		select {
+		case <-ec.done:
+			return
+		case data := <-ec.out:
+			if err := writeAll(ec.conn, data); err != nil {
+				ec.close()
+				return
+			}
+		}
+	}
+}
+
+func writeAll(conn net.Conn, data []byte) error {
+	for len(data) > 0 {
+		n, err := conn.Write(data)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	return nil
 }
 
 func New(c ipc.Compositor, path string) *Server {
@@ -33,7 +111,7 @@ func New(c ipc.Compositor, path string) *Server {
 		compositor: c,
 		socketPath: path,
 		cache:      ipc.NewStateCache(),
-		clients:    make(map[net.Conn]struct{}),
+		clients:    make(map[net.Conn]*eventClient),
 		idleMgr:    idleMgr,
 	}
 	if idleMgr != nil {
@@ -177,15 +255,17 @@ func (s *Server) resolveID(id string) (string, error) {
 }
 
 func (s *Server) handleConnection(conn net.Conn) {
-	defer conn.Close()
 	defer func() {
 		s.clientsMu.Lock()
-		delete(s.clients, conn)
+		if ec, ok := s.clients[conn]; ok {
+			delete(s.clients, conn)
+			ec.close()
+		}
 		s.clientsMu.Unlock()
+		_ = conn.Close()
 	}()
 
 	dec := json.NewDecoder(conn)
-	enc := json.NewEncoder(conn)
 
 	for {
 		var req Request
@@ -895,22 +975,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 			}
 			result = map[string]bool{"dark": dark}
 		case "System.Subscribe":
-			s.clientsMu.Lock()
-			s.clients[conn] = struct{}{}
-			s.clientsMu.Unlock()
-			notif := Notification{
-				JSONRPC: "2.0",
-				Method:  "State.Dump",
-				State: &StateDump{
-					Windows:    s.cache.GetWindows(),
-					Workspaces: s.cache.GetWorkspaces(),
-					Monitors:   s.cache.GetMonitors(),
-				},
-			}
-			if data, err := json.Marshal(notif); err == nil {
-				data = append(data, '\n')
-				conn.Write(data)
-			}
+			s.subscribe(conn)
 			result = "subscribed"
 
 		default:
@@ -925,7 +990,13 @@ func (s *Server) handleConnection(conn net.Conn) {
 			resp.Result = "ok"
 		}
 
-		enc.Encode(resp)
+		data, err := json.Marshal(resp)
+		if err != nil {
+			return
+		}
+		if !s.writeClientMessage(conn, append(data, '\n')) {
+			return
+		}
 	}
 }
 
@@ -943,8 +1014,8 @@ type Notification struct {
 }
 
 func (s *Server) broadcastEvent(method string, params interface{}) {
-	s.clientsMu.RLock()
-	defer s.clientsMu.RUnlock()
+	s.clientsMu.Lock()
+	defer s.clientsMu.Unlock()
 
 	if len(s.clients) == 0 {
 		return
@@ -954,11 +1025,7 @@ func (s *Server) broadcastEvent(method string, params interface{}) {
 		JSONRPC: "2.0",
 		Method:  method,
 		Params:  params,
-		State: &StateDump{
-			Windows:    s.cache.GetWindows(),
-			Workspaces: s.cache.GetWorkspaces(),
-			Monitors:   s.cache.GetMonitors(),
-		},
+		State:   s.stateDump(),
 	}
 
 	data, err := json.Marshal(notif)
@@ -967,11 +1034,52 @@ func (s *Server) broadcastEvent(method string, params interface{}) {
 	}
 	data = append(data, '\n')
 
-	for conn := range s.clients {
-		go func(c net.Conn) {
-			c.Write(data)
-		}(conn)
+	for _, ec := range s.clients {
+		ec.enqueue(data)
 	}
+}
+
+func (s *Server) subscribe(conn net.Conn) {
+	s.clientsMu.Lock()
+	defer s.clientsMu.Unlock()
+
+	ec, ok := s.clients[conn]
+	if !ok {
+		ec = newEventClient(conn)
+		s.clients[conn] = ec
+		go ec.writeLoop()
+	}
+
+	data, err := json.Marshal(Notification{
+		JSONRPC: "2.0",
+		Method:  "State.Dump",
+		State:   s.stateDump(),
+	})
+	if err == nil {
+		ec.enqueue(append(data, '\n'))
+	}
+}
+
+func (s *Server) stateDump() *StateDump {
+	return &StateDump{
+		Windows:    s.cache.GetWindows(),
+		Workspaces: s.cache.GetWorkspaces(),
+		Monitors:   s.cache.GetMonitors(),
+	}
+}
+
+// writeClientMessage sends RPC replies through the subscription writer once a
+// connection has subscribed, keeping them from interleaving with notifications.
+func (s *Server) writeClientMessage(conn net.Conn, data []byte) bool {
+	s.clientsMu.RLock()
+	ec, subscribed := s.clients[conn]
+	if subscribed {
+		ok := ec.enqueue(data)
+		s.clientsMu.RUnlock()
+		return ok
+	}
+	s.clientsMu.RUnlock()
+	return writeAll(conn, data) == nil
 }
 
 func (s *Server) handleIdleMonitorChanged(id uint32, isIdle bool) {

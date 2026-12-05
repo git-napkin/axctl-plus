@@ -16,11 +16,12 @@ import (
 )
 
 type Hyprland struct {
-	signature      string
-	mu             sync.Mutex
-	versionMu      sync.Mutex
-	versionKnown   bool
-	useLuaDispatch bool
+	signature         string
+	mu                sync.Mutex
+	versionMu         sync.Mutex
+	versionKnown      bool
+	useLuaDispatch    bool
+	addressWorkspaces bool
 }
 
 func New() (*Hyprland, error) {
@@ -36,11 +37,10 @@ func (h *Hyprland) getSocketPath(socketName string) string {
 	return fmt.Sprintf("%s/hypr/%s/%s", runtimeDir, h.signature, socketName)
 }
 
-// hyprWorkspaceRef is the workspace object Hyprland embeds in clients /
-// monitors / workspace list JSON. Pre-0.56 exposed a numeric "id"; 0.56+
-// replaced it with address + type + name (no "id"). Prefer the legacy id when
-// present, otherwise fall back to name (what monitors still use for
-// active_workspace) and finally address.
+// hyprWorkspaceRef is the workspace object Hyprland embeds in clients,
+// monitors, and workspace list JSON. Pre-0.56 exposed a numeric id; 0.56
+// omitted it and still provides a useful name; 0.57 makes address the
+// canonical identity, including for special workspaces.
 type hyprWorkspaceRef struct {
 	ID      int    `json:"id"`
 	Address string `json:"address"`
@@ -87,31 +87,50 @@ func (h *Hyprland) dispatch(cmd string) (string, error) {
 	return resp, nil
 }
 
-func (h *Hyprland) supportsLuaDispatchers() bool {
+func (h *Hyprland) versionInfo() (luaDispatch bool, addressWorkspaces bool) {
 	h.versionMu.Lock()
 	if h.versionKnown {
-		useLuaDispatch := h.useLuaDispatch
+		luaDispatch, addressWorkspaces = h.useLuaDispatch, h.addressWorkspaces
 		h.versionMu.Unlock()
-		return useLuaDispatch
+		return luaDispatch, addressWorkspaces
 	}
 	h.versionMu.Unlock()
 
 	resp, err := h.dispatch("j/version")
 	if err != nil {
-		return false
+		return false, false
 	}
 
 	version, err := parseHyprlandVersion(resp)
 	if err != nil {
-		return false
+		return false, false
 	}
 
-	useLuaDispatch := isHyprlandVersionAtLeast(version, 0, 55)
+	luaDispatch = isHyprlandVersionAtLeast(version, 0, 55)
+	addressWorkspaces = isHyprlandVersionAtLeast(version, 0, 57)
+
 	h.versionMu.Lock()
-	h.useLuaDispatch = useLuaDispatch
+	h.useLuaDispatch = luaDispatch
+	h.addressWorkspaces = addressWorkspaces
 	h.versionKnown = true
 	h.versionMu.Unlock()
-	return useLuaDispatch
+	return luaDispatch, addressWorkspaces
+}
+
+func (h *Hyprland) supportsLuaDispatchers() bool {
+	luaDispatch, _ := h.versionInfo()
+	return luaDispatch
+}
+
+func workspaceIdentityForVersion(workspace hyprWorkspaceRef, addressWorkspaces bool) string {
+	if addressWorkspaces && workspace.Address != "" {
+		return workspace.Address
+	}
+	return workspace.idString()
+}
+
+func specialWorkspaceOpen(workspace hyprWorkspaceRef) bool {
+	return workspace.Name != "" && (workspace.Address != "" || workspace.ID != 0)
 }
 
 func (h *Hyprland) dispatchVersioned(legacy, lua string) (string, error) {
@@ -271,6 +290,7 @@ func (h *Hyprland) ListWindows() ([]ipc.Window, error) {
 	if err := json.Unmarshal([]byte(resp), &clients); err != nil {
 		return nil, err
 	}
+	_, addressWorkspaces := h.versionInfo()
 
 	windows := make([]ipc.Window, len(clients))
 	for i, c := range clients {
@@ -292,7 +312,7 @@ func (h *Hyprland) ListWindows() ([]ipc.Window, error) {
 			ID:           c.Address,
 			Title:        c.Title,
 			AppID:        c.Class,
-			WorkspaceID:  c.Workspace.idString(),
+			WorkspaceID:  workspaceIdentityForVersion(c.Workspace, addressWorkspaces),
 			IsUrgent:     c.Urgent,
 			IsFloating:   c.Floating,
 			IsFullscreen: c.Fullscreen == 2,
@@ -468,14 +488,17 @@ func (h *Hyprland) ListWorkspaces() ([]ipc.Workspace, error) {
 
 	activeResp, _ := h.dispatch("j/activeworkspace")
 	var activeWS hyprWorkspaceRef
+	activeID := ""
+	_, addressWorkspaces := h.versionInfo()
 	if activeResp != "" {
-		json.Unmarshal([]byte(activeResp), &activeWS)
+		if err := json.Unmarshal([]byte(activeResp), &activeWS); err == nil && (activeWS.ID != 0 || activeWS.Name != "" || activeWS.Address != "") {
+			activeID = workspaceIdentityForVersion(activeWS, addressWorkspaces)
+		}
 	}
-	activeID := activeWS.idString()
 
 	res := make([]ipc.Workspace, len(workspaces))
 	for i, w := range workspaces {
-		id := w.idString()
+		id := workspaceIdentityForVersion(w.hyprWorkspaceRef, addressWorkspaces)
 		res[i] = ipc.Workspace{
 			ID:        id,
 			Name:      w.Name,
@@ -501,8 +524,9 @@ func (h *Hyprland) ActiveWorkspace() (*ipc.Workspace, error) {
 	if err := json.Unmarshal([]byte(resp), &ws); err != nil {
 		return nil, err
 	}
+	_, addressWorkspaces := h.versionInfo()
 	return &ipc.Workspace{
-		ID:        ws.idString(),
+		ID:        workspaceIdentityForVersion(ws.hyprWorkspaceRef, addressWorkspaces),
 		Name:      ws.Name,
 		MonitorID: ws.Monitor,
 		IsActive:  true,
@@ -547,31 +571,40 @@ func (h *Hyprland) ListMonitors() ([]ipc.Monitor, error) {
 		X               int     `json:"x"`
 		Y               int     `json:"y"`
 		Transform       int     `json:"transform"`
-		ActiveWorkspace struct {
-			Name string `json:"name"`
-		} `json:"activeWorkspace"`
+		ActiveWorkspace hyprWorkspaceRef `json:"activeWorkspace"`
+		SpecialWorkspace hyprWorkspaceRef `json:"specialWorkspace"`
 	}
 
 	if err := json.Unmarshal([]byte(resp), &monitors); err != nil {
 		return nil, err
 	}
+	_, addressWorkspaces := h.versionInfo()
 
 	res := make([]ipc.Monitor, len(monitors))
 	for i, m := range monitors {
+		activeID := workspaceIdentityForVersion(m.ActiveWorkspace, addressWorkspaces)
+		visibleID := activeID
+		if specialWorkspaceOpen(m.SpecialWorkspace) {
+			visibleID = workspaceIdentityForVersion(m.SpecialWorkspace, addressWorkspaces)
+		}
+		logicalWidth, logicalHeight := ipc.LogicalSizeFromPhysical(m.Width, m.Height, m.Scale)
 		res[i] = ipc.Monitor{
-			ID:          fmt.Sprintf("%d", m.ID),
-			Name:        m.Name,
-			Description: "",
-			Width:       m.Width,
-			Height:      m.Height,
-			RefreshRate: m.RefreshRate,
-			Scale:       m.Scale,
-			IsFocused:   m.Focused,
+			ID:            fmt.Sprintf("%d", m.ID),
+			Name:          m.Name,
+			Description:   "",
+			Width:         m.Width,
+			Height:        m.Height,
+			LogicalWidth:  logicalWidth,
+			LogicalHeight: logicalHeight,
+			RefreshRate:   m.RefreshRate,
+			Scale:         m.Scale,
+			IsFocused:     m.Focused,
 			Metadata: map[string]interface{}{
-				"active_workspace": m.ActiveWorkspace.Name,
-				"x":                m.X,
-				"y":                m.Y,
-				"transform":        m.Transform,
+				"active_workspace":  activeID,
+				"visible_workspace": visibleID,
+				"x":                 m.X,
+				"y":                 m.Y,
+				"transform":         m.Transform,
 			},
 		}
 	}
