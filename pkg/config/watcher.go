@@ -45,6 +45,20 @@ func (cw *ConfigWatcher) Stop() {
 
 func (cw *ConfigWatcher) loop() {
 	var debounceTimer *time.Timer
+	var debounceC <-chan time.Time
+
+	scheduleReload := func() {
+		if debounceTimer != nil {
+			if !debounceTimer.Stop() {
+				select {
+				case <-debounceTimer.C:
+				default:
+				}
+			}
+		}
+		debounceTimer = time.NewTimer(200 * time.Millisecond)
+		debounceC = debounceTimer.C
+	}
 
 	for {
 		select {
@@ -58,22 +72,34 @@ func (cw *ConfigWatcher) loop() {
 			if !ok {
 				return
 			}
-			if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) == 0 {
+
+			// A watched file loses its inode watch when it is replaced by an
+			// atomic save. fsnotify reports that invalidation as Remove (often
+			// after Rename). Re-add the current path now, then reload after the
+			// writer has finished the replacement. This also makes repeated
+			// replacements recover instead of leaving a stale watch behind.
+			if event.Op&fsnotify.Remove != 0 {
+				fmt.Printf("[axctl-config] Watch invalidated for %s (%s), re-registering\n", event.Name, event.Op)
+				cw.updateWatchedFiles()
+				scheduleReload()
 				continue
 			}
 
-			if debounceTimer != nil {
-				debounceTimer.Stop()
+			if event.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) == 0 {
+				continue
 			}
-			debounceTimer = time.AfterFunc(200*time.Millisecond, func() {
-				cw.reload()
-			})
+			scheduleReload()
 
 		case err, ok := <-cw.watcher.Errors:
 			if !ok {
 				return
 			}
 			fmt.Printf("[axctl-config] Watcher error: %v\n", err)
+
+		case <-debounceC:
+			debounceTimer = nil
+			debounceC = nil
+			cw.reload()
 		}
 	}
 }
@@ -103,10 +129,12 @@ func (cw *ConfigWatcher) updateWatchedFiles() {
 
 	for _, p := range paths {
 		newWatched[p] = true
-		if !cw.watched[p] {
-			if err := cw.watcher.Add(p); err != nil {
-				fmt.Printf("[axctl-config] Warning: cannot watch %s: %v\n", p, err)
-			}
+		// Re-add every current path: Add is idempotent for a live watch and
+		// restores it when a rename/replacement invalidated its old inode.
+		// Doing this on each reload also self-heals if an invalidation event
+		// was coalesced or missed.
+		if err := cw.watcher.Add(p); err != nil {
+			fmt.Printf("[axctl-config] Warning: cannot watch %s: %v\n", p, err)
 		}
 	}
 
